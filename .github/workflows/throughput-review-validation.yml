@@ -1,0 +1,45 @@
+name: Throughput scenario review verification (fork only)
+on:
+  push:
+    branches: ['review/throughput-validation']
+    paths: ['.github/workflows/throughput-review-validation.yml']
+permissions:
+  contents: read
+jobs:
+  test:
+    if: github.repository == 'AnasBedr/plimsoll'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        node: ['20','22','24']
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: ${{ matrix.node }}
+          cache: npm
+      - run: npm ci
+      - name: Full unit and regression suite, including golden transcript
+        run: |
+          set -o pipefail
+          npm test 2>&1 | tee test.log
+          if grep -qE '^. skipped [1-9]' test.log; then
+            echo "Unexpected skipped tests"
+            exit 1
+          fi
+      - name: Reproduce unchanged 1,100-case sensitivity grid
+        run: |
+          node scripts/throughput-sensitivity.mjs > sensitivity-results.json
+          node -e "const r=require('./sensitivity-results.json'); if(r.grid.cases!==1100||r.grid.nonmonotone!==34||r.grade!=='derived conditional sensitivity; throughput remains published') process.exit(1); console.log(r.grade,r.grid.cases,r.grid.nonmonotone)"
+          npm run docs:counts
+          git diff --exit-code docs/architecture.md
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: throughput-review-node-${{ matrix.node }}
+          path: |
+            test.log
+            sensitivity-results.json
+          retention-days: 2
