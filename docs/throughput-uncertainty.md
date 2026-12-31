@@ -59,12 +59,24 @@ fits the capacity of that particular scenario. Capacity changes linearly in
 (s) on a plateau, which makes reachability an additional condition even when
 monthly cost is constant.
 
-Because per-replica concurrency shrinks when replica count grows, the product
-(r(s)g(s)) need not be monotone. The proposed analysis enumerates all
+Concurrency is held once per fleet (C), not once per replica. Increasing
+replica count reduces every replica's share of the fixed concurrency and
+therefore can reduce its GPU width. The count rises while the width falls;
+their integer product (r(s)g(s)) need not be monotone. The same mechanism is
+documented in [paper §6.1](from-free-weights-to-reliable-tokens.md#61-where-this-weakness-binds-and-where-it-does-not)
+and [PR #125](https://github.com/openplimsoll/plimsoll/pull/125): Table 9's
+Llama 3.3 70B first boundary adds one GPU, not an entire second three-GPU
+replica. The 34 stress-grid witnesses below generalize that conditional
+mechanism, not a measured property of deployed hardware. The proposed analysis enumerates all
 replica boundaries and one interior point of each plateau, and checks the
 capacity limits on both sides. This is exact under the current no-width
 throughput assumption, not a general prediction about tensor parallelism.
-A later width-dependent throughput term requires revisiting the enumeration.
+The implementation explicitly checks equal positive aggregate replica
+throughput at widths 1 and 2 before computing the boundary and throws if
+they disagree. This is a regression tripwire for the current width-free
+model, not a proof that two equal points imply a globally flat future fit.
+Any later width-dependent throughput term requires revisiting the
+enumeration.
 This method holds demand, context, concurrency, HA and economics fixed within
 each scenario; it does not solve the distinct queueing problem where
 concurrency itself depends on service time.

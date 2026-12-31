@@ -3,14 +3,28 @@
 // holding aggregate concurrency fixed, more replicas can reduce width.
 import { aggTokPerSec, modelEconomics } from './hwcalc.js'
 
+// The breakpoint formula assumes that throughputFor() has no GPU-count term.
+// Compare exactly, since today both widths use the same expression. If this
+// invariant changes, the fixed-point sizing may still work but these plateaus
+// are no longer certified; stop rather than publish a misleading range.
+export function requireWidthInvariantThroughput(rateAtWidth) {
+  const one = rateAtWidth(1)
+  const two = rateAtWidth(2)
+  if (!(Number.isFinite(one) && one > 0 && one === two)) {
+    throw new RangeError('exact plateau enumeration requires equal positive replica throughput at widths 1 and 2; revise the scenario model')
+  }
+  return one
+}
+
 export function throughputScenarios(model, gpu, precision, opts, lo, hi) {
   if (!(Number.isFinite(lo) && Number.isFinite(hi) && lo > 0 && hi >= lo)) {
     throw new RangeError('require finite throughput multipliers 0 < lo <= hi')
   }
   const run = (multiplier) => modelEconomics(model, gpu, precision, { ...opts, throughputMultiplier: multiplier })
+  const rate = requireWidthInvariantThroughput(width => aggTokPerSec(model, gpu, precision, width))
   const base = run(1)
   const peak = opts.peakTokPerMin ?? 100000
-  const ratio = peak * base.workFactor / (aggTokPerSec(model, gpu, precision, 1) * 60)
+  const ratio = peak * base.workFactor / (rate * 60)
   // Under the current no-width throughput term, ceil(ratio/m) gives the
   // replica count. Every possible change occurs at ratio/n.
   const maxReplicas = Math.ceil(ratio / lo)

@@ -3,7 +3,7 @@ import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
 import { pricedGpus, pricedModels, servingPrecisionFor } from '../client/src/hwdata.js'
 import { aggTokPerSec, gpusNeeded, deriveWorkload, modelEconomics, decodeEquivalentTokens } from '../client/src/hwcalc.js'
-import { throughputScenarios } from '../client/src/throughput-scenarios.js'
+import { requireWidthInvariantThroughput, throughputScenarios } from '../client/src/throughput-scenarios.js'
 import { servingPrecisionMap } from '../server/openrouter.js'
 const J = p=>JSON.parse(readFileSync(new URL(p,import.meta.url)))
 const models = pricedModels(J('../server/paper-prices.json'))
@@ -26,12 +26,28 @@ test('unit multiplier reproduces baseline; API demand and cost unchanged',()=>{
     assert.equal(a.apiMonthly,b.apiMonthly)
     assert.equal(a.monthlyTokens,b.monthlyTokens)
     assert.ok(a.capacityTokMin+1e-8>=o.peakTokPerMin)
+    assert.equal(a.binding,a.replicas>1?'throughput':a.gpusPerReplica>1?'vram':'demand')
   }
 })
 test('reject invalid multipliers, reversed bounds and excessive enumeration',()=>{
   for(const x of [0,-1,NaN,Infinity]) assert.throws(()=>modelEconomics(m,gpu,p,{...opts(),throughputMultiplier:x}),RangeError)
   for(const [lo,hi] of [[0,1],[2,1],[NaN,1],[1,Infinity],[1e-12,1]]) {
     assert.throws(()=>throughputScenarios(m,gpu,p,opts(),lo,hi),RangeError)
+  }
+})
+test('exact breakpoint enumeration fails closed if replica throughput gains width dependence',()=>{
+  const widths=[]
+  const constant=width=>{ widths.push(width); return 100 }
+  assert.equal(requireWidthInvariantThroughput(constant),100)
+  assert.deepEqual(widths,[1,2])
+  assert.throws(()=>requireWidthInvariantThroughput(width=>100*width), /equal positive replica throughput/)
+  for (const invalid of [0,NaN,Infinity]) {
+    assert.throws(()=>requireWidthInvariantThroughput(()=>invalid),RangeError)
+  }
+  for (const model of models) {
+    const precision=servingPrecisionFor(model,sp[model.id]).id
+    assert.equal(requireWidthInvariantThroughput(width=>aggTokPerSec(model,gpu,precision,width)),
+      aggTokPerSec(model,gpu,precision,1))
   }
 })
 test('VRAM floor is asymmetric: no cheaper fleet above fitted rate',()=>{

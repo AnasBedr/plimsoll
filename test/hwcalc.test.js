@@ -15,7 +15,7 @@ import { MODELS, KV_ARCH, PRECISIONS, pricedGpus, pricedModels, servingPrecision
 import {
   kvBytesPerToken, vramBreakdown, vramNeed, gpusNeeded, gpusForDemand, deriveWorkload, deriveConcurrency,
   decodeEquivalentTokens, correlationTax, temporalTax, modelEconomics, decomposeCost, PER_STREAM_DECODE,
-  WORKLOAD_SHAPES, VRAM_ASSUMPTIONS
+  WORKLOAD_SHAPES, VRAM_ASSUMPTIONS, BINDING_CONSTRAINT, DEFAULT_SERVING
 } from '../client/src/hwcalc.js'
 import { fitBoundaries } from '../client/src/sensitivity.js'
 import { throughputFor } from '../client/src/throughput.js'
@@ -261,13 +261,209 @@ describe('the fit cliff is the inverse of the fit', () => {
   })
 
   test('the step gauge agrees with the boundaries it sits between', () => {
+    // Asserting stepUsed ∈ [0,1] and headroomGB >= 0 would assert NOTHING: both are
+    // clamped on the way out, so they hold however wrong the arithmetic behind them
+    // is. What can fail is whether the clamps ever had anything to clamp — whether
+    // the KV this replica holds really lies between the allowance of one card fewer
+    // and the allowance of the cards the gauge says it has, and whether the two
+    // published figures are that position rather than a saturated edge.
+    //
+    // Both edges are reconstructed from the gauge's OWN output, since
+    // total = fixed·(1 + frag) + kv makes the fixed term fit.totalGB − fit.kvGB.
+    let multiCard = 0
     sweep((m, g, prec, s, id) => {
       const fit = fitBoundaries(m, g, prec, s)
-      assert.ok(fit.stepUsed >= 0 && fit.stepUsed <= 1, `${id}: stepUsed outside [0,1]`)
-      assert.ok(fit.headroomGB >= 0, `${id}: negative headroom`)
+      const fixedWithFrag = fit.totalGB - fit.kvGB
+      const lo = (fit.gpusPerReplica - 1) * g.vram - fixedWithFrag
+      const hi = fit.gpusPerReplica * g.vram - fixedWithFrag
+      const tol = 1e-9 * Math.max(1, hi)
+
+      assert.ok(fit.kvGB <= hi + tol,
+        `${id}: ${fit.kvGB.toFixed(3)}GB of KV does not fit the ${fit.gpusPerReplica} cards the gauge reports`)
+      if (fit.gpusPerReplica > 1) {
+        multiCard++
+        assert.ok(fit.kvGB > lo,
+          `${id}: one card fewer would have held this replica — the gauge is on a step it is not in`)
+      }
+      // Unclamped, both of them: if either clamp fires the gauge is reporting a
+      // position it did not compute.
+      assert.ok(Math.abs(fit.headroomGB - (hi - fit.kvGB)) <= tol,
+        `${id}: headroom ${fit.headroomGB.toFixed(3)}GB is not the ${(hi - fit.kvGB).toFixed(3)}GB left on this step`)
+      assert.ok(Math.abs(fit.stepUsed - (fit.kvGB - lo) / (hi - lo)) <= 1e-9,
+        `${id}: stepUsed ${fit.stepUsed.toFixed(6)} is not where the replica sits between its edges`)
+
       assert.ok(fit.nextCtxAt >= s.ctxTokens, `${id}: the context cliff is behind us`)
       assert.ok(fit.nextConcAt >= s.concurrency, `${id}: the concurrency cliff is behind us`)
     })
+    // The lower-edge assertion is vacuous on a single-card replica, where the
+    // allowance of "one card fewer" is negative. Say out loud that it was tested.
+    assert.ok(multiCard > 0, 'the sweep must include replicas that span more than one card')
+  })
+
+  test('the gauge sizes the replica the fleet routes to, not the whole fleet', () => {
+    // Concurrency is a property of the FLEET: a request is in flight on exactly one
+    // replica, so its cache is held once. fitBoundaries sized its replica from the
+    // whole fleet's N, which prices a replica nobody builds and puts the gauge on a
+    // step the cost model never enters. It must size from the share gpusForDemand
+    // provisions for — and be handed that share rather than re-derive it.
+    const shapes = WORKLOAD_SHAPES.filter((s) => ['reasoning', 'chat', 'agentic'].includes(s.id))
+    let multiReplica = 0
+    for (const m of catalogue) {
+      for (const g of gpus) {
+        // .id, not the object: every function below resolves a precision by id and
+        // falls back to PRECISIONS[0] for anything else, so passing the record would
+        // sweep one precision while claiming to sweep the served one.
+        const prec = servingPrecisionFor(m).id
+        for (const shape of shapes) {
+          const wl = deriveWorkload({
+            dailyRequests: 500e6 / (shape.avgIn + shape.avgOut),
+            avgTokensIn: shape.avgIn, avgTokensOut: shape.avgOut, peakiness: shape.peakiness
+          })
+          const concurrency = deriveConcurrency({
+            peakTokPerMin: wl.peakTokPerMin, avgTokensIn: shape.avgIn, avgTokensOut: shape.avgOut
+          })
+          const work = decodeEquivalentTokens({
+            inTokens: 1 - wl.outputShare, outTokens: wl.outputShare, prefixReuse: shape.prefixReuse
+          })
+          const serving = { ctxTokens: shape.ctxTokens, concurrency }
+          const fleet = gpusForDemand(m, g, prec, wl.peakTokPerMin * work, serving)
+          if (fleet.replicas > 1) multiReplica++
+          const where = `${m.id}/${g.id}/${prec}/${shape.id}`
+
+          const fit = fitBoundaries(m, g, prec, {
+            ...serving, replicas: fleet.replicas, concurrencyPerReplica: fleet.concurrencyPerReplica
+          })
+          assert.equal(fit.gpusPerReplica, fleet.gpusPerReplica,
+            `${where}: the cliff gauge labels ${fit.gpusPerReplica} GPUs per replica where the ` +
+            `cost model provisions ${fleet.gpusPerReplica}`)
+          assert.equal(fit.concurrencyPerReplica, fleet.concurrencyPerReplica,
+            `${where}: the gauge sized for a share the fleet does not route`)
+
+          // Told only the replica count, it must reach the same share: the fallback
+          // is what any caller that has not got the fleet object will take.
+          const fallback = fitBoundaries(m, g, prec, { ...serving, replicas: fleet.replicas })
+          assert.equal(fallback.gpusPerReplica, fleet.gpusPerReplica,
+            `${where}: the fallback share disagrees with the one the fleet uses`)
+
+          // The concurrency cliff is reported fleet-wide, the unit that went in.
+          assert.ok(fit.nextConcAt >= concurrency,
+            `${where}: the concurrency cliff is behind the fleet's own concurrency`)
+        }
+      }
+    }
+    assert.ok(multiReplica > 0, 'the sweep must include fleets of more than one replica')
+  })
+})
+
+describe('what chose the fleet', () => {
+  // The fleet is gpusPerReplica × replicas, set by two different layers. Which
+  // one is binding is not visible in the product, and it decides how an error in
+  // the throughput model propagates — so it is reported rather than inferred.
+  //
+  // THE PROBE. Throughput reaches fleet sizing through exactly one quantity:
+  // peak work divided by one replica's tokens/min. So a throughput model k times
+  // better is, for sizing, demand divided by k. `fleetAt(k)` below applies that,
+  // and k > 1 is the optimistic direction.
+  //
+  // That substitution is only worth anything if the probe can actually move a
+  // fleet, so the throughput-bound case below is the control: the same probe,
+  // the same k, and the fleet has to change. Without it this file would assert
+  // insensitivity with no evidence that it was measuring anything.
+  const serving = DEFAULT_SERVING
+  // The workload the paper publishes (scripts/paper-figures.mjs CFG).
+  const PUBLISHED = { dailyRequests: 200000, avgTokensIn: 2000, avgTokensOut: 500, peakiness: 3 }
+  const peakWorkFor = (dailyRequests) => {
+    const w = deriveWorkload({ ...PUBLISHED, dailyRequests })
+    return w.peakTokPerMin * decodeEquivalentTokens({
+      inTokens: 1 - w.outputShare, outTokens: w.outputShare, prefixReuse: 0
+    })
+  }
+  const fleetAt = (dailyRequests, k = 1) =>
+    gpusForDemand(model, gpu, 'fp8', peakWorkFor(dailyRequests) / k, serving)
+
+  test('the published configuration is VRAM-floored, and says so', () => {
+    const f = fleetAt(PUBLISHED.dailyRequests)
+    assert.equal(f.binding, 'vram', 'the paper computes its headline where VRAM, not throughput, sizes the fleet')
+    assert.equal(f.replicas, 1, 'one replica — nothing was added for throughput')
+    assert.equal(f.numGpus, f.floorVram, 'the fleet is exactly the VRAM floor')
+    assert.ok(f.floorVram > 1, "'vram' must mean a floor above one card, or it is indistinguishable from 'demand'")
+  })
+
+  test('enough demand makes it throughput-bound instead', () => {
+    const f = fleetAt(PUBLISHED.dailyRequests * 5)
+    assert.equal(f.binding, 'throughput')
+    assert.ok(f.replicas > 1, 'more than one replica is what throughput-bound means')
+    assert.ok(f.numGpus > f.floorVram, 'the fleet has been pushed above its VRAM floor')
+  })
+
+  test("a single card serving everything is neither, and is graded 'demand'", () => {
+    const small = pricedModels(J('server/paper-prices.json'))
+      .find((m) => gpusNeeded(m, gpu, 'fp8', serving) === 1)
+    assert.ok(small, 'this test needs one catalogue model that fits a single H100')
+    const f = gpusForDemand(small, gpu, 'fp8', 1, serving)
+    assert.equal(f.binding, 'demand')
+    assert.equal(f.numGpus, 1)
+  })
+
+  test('every binding constraint the model can return has prose for it', () => {
+    // A surface reading BINDING_CONSTRAINT[binding] gets `undefined` for a branch
+    // nobody wrote copy for, and renders nothing rather than failing.
+    for (const id of ['vram', 'throughput', 'demand']) {
+      assert.ok(BINDING_CONSTRAINT[id]?.label, `no prose for the '${id}' constraint`)
+      assert.ok(BINDING_CONSTRAINT[id]?.note, `no explanation for the '${id}' constraint`)
+    }
+  })
+
+  test('in the VRAM-floored regime, throughput error is one-sided', () => {
+    const base = fleetAt(PUBLISHED.dailyRequests)
+    assert.equal(base.binding, 'vram', 'this test is about the VRAM-floored regime')
+
+    // A better-than-modelled throughput buys nothing. The fleet is already on a
+    // floor it cannot go below, so the optimistic direction is free.
+    for (const k of [1.1, 1.25, 2, 10, 100]) {
+      const f = fleetAt(PUBLISHED.dailyRequests, k)
+      assert.equal(f.numGpus, base.numGpus,
+        `throughput ${k}× better shrank the fleet from ${base.numGpus} to ${f.numGpus} — it is supposed to be floored`)
+      assert.equal(f.binding, 'vram', `at ${k}× the constraint should still be VRAM`)
+    }
+
+    // And the insensitivity is BOUNDED, which is the half that can fail. If the
+    // fleet ignored throughput in both directions — a term dropped, say — there
+    // would be no k at which it moves, and this would never terminate its scan.
+    let breaks = null
+    for (let k = 0.99; k > 0.05; k -= 0.005) {
+      if (fleetAt(PUBLISHED.dailyRequests, k).numGpus > base.numGpus) { breaks = k; break }
+    }
+    assert.ok(breaks != null,
+      'no shortfall in modelled throughput ever grew the fleet — then it is not sized by throughput at all')
+    assert.ok(breaks < 1, 'the headroom must be positive in the floored regime')
+  })
+
+  test('above the floor the fleet moves with throughput in both directions', () => {
+    // The control for the probe above. Same model, same lever, five times the
+    // demand — and now the optimistic direction has to pay.
+    const busy = PUBLISHED.dailyRequests * 5
+    const base = fleetAt(busy)
+    assert.equal(base.binding, 'throughput')
+    assert.ok(fleetAt(busy, 2).numGpus < base.numGpus,
+      'twice the throughput should buy a smaller fleet once the VRAM floor is not binding')
+    assert.ok(fleetAt(busy, 0.5).numGpus > base.numGpus,
+      'half the throughput should cost a larger one')
+  })
+
+  test('modelEconomics reports the same constraint it sized the fleet with', () => {
+    // The constraint has to come off the object that decided the fleet. Two
+    // surfaces deriving it separately is how they come to disagree.
+    for (const dailyRequests of [PUBLISHED.dailyRequests, PUBLISHED.dailyRequests * 5]) {
+      const w = deriveWorkload({ ...PUBLISHED, dailyRequests })
+      const e = modelEconomics(model, gpu, 'fp8', {
+        mode: 'own', amortMonths: 36, kwhCost: 0.12, pue: 1.3, overheadPct: 15,
+        personnelMonthly: 3000, spacePerKwMonth: 150, haFactor: 1,
+        peakTokPerMin: w.peakTokPerMin, dutyPct: w.dutyPct, outputShare: w.outputShare
+      })
+      assert.equal(e.binding, fleetAt(dailyRequests).binding, `${dailyRequests} req/day`)
+      assert.equal(e.usableGpus, e.gpusPerReplica * e.replicas, 'the two factors must multiply to the fleet')
+    }
   })
 })
 
